@@ -1,60 +1,49 @@
 using System;
 using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using MatchKit.Core;
-using System.Threading;
-using System.Text;
 
 namespace MatchKit.Tray
 {
     public class TrayApplicationContext : ApplicationContext
     {
-        private NotifyIcon _trayIcon;
+        private const int ErrorHotkeyAlreadyRegistered = 1409;
+        private const int MaxNotifyIconTextLength = 63;
+
         private readonly AutomationOrchestrator _orchestrator;
         private readonly AutomationOrchestrator.AutomationConfig _config;
-        private readonly Keys _hotkeyEnumInternal;
-        private Form _hiddenForm;
-        private StringBuilder _threadLog;
+        private readonly HotkeyBinding _hotkeyBinding;
+        private readonly DiagnosticLog _diagnostics = new DiagnosticLog(50);
+        private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
+        private readonly string _idleTooltip;
 
-        private Mutex _hotkeyMutex;
-        private string _hotkeyMutexName;
-        private bool _debugModeInternal;
+        private NotifyIcon? _trayIcon;
+        private ContextMenuStrip? _contextMenu;
+        private Icon? _trayIconGraphic;
+        private GlobalHotkeyWindow? _hotkeyWindow;
+        private Mutex? _hotkeyMutex;
+        private string _hotkeyMutexName = string.Empty;
+        private int _isExecuting;
+        private bool _lastBalloonWasError;
+        private bool _disposed;
 
         public TrayApplicationContext(
             string windowIdentifier,
             string regexPattern,
-            string urlTemplate,
-            string jsonKey,
-            Keys hotkeyEnum,
+            string? urlTemplate,
+            string? jsonKey,
+            HotkeyBinding hotkeyBinding,
             bool debugMode,
-            string hotkeyStringLiteral
-            )
+            TimeSpan? requestTimeout = null)
         {
-            _threadLog = new StringBuilder();
-            _debugModeInternal = debugMode;
-            LogThreadInfo("[TrayApplicationContext] Constructor entered");
+            _hotkeyBinding = hotkeyBinding ?? throw new ArgumentNullException(nameof(hotkeyBinding));
+            string canonicalHotkey = _hotkeyBinding.ToDisplayString();
+            _idleTooltip = TruncateTooltip($"MatchKit - Press {canonicalHotkey}");
 
-            string sanitizedHotkeyString = hotkeyStringLiteral
-                .Replace("+", "_Plus_")
-                .Replace("^", "Ctrl_")
-                .Replace("%", "Alt_")
-                .Replace("#", "Win_")
-                .Replace("!", "Shift_")
-                .Replace(" ", "_Space_")
-                .Replace("\\", "_Backslash_")
-                .Replace("/", "_Slash_")
-                .Replace(":", "_Colon_")
-                .Replace("*", "_Asterisk_")
-                .Replace("?", "_Question_")
-                .Replace("\"", "_Quote_")
-                .Replace("<", "_LessThan_")
-                .Replace(">", "_GreaterThan_")
-                .Replace("|", "_Pipe_")
-                .Replace(",", "_Comma_")
-                .Replace(".", "_Period_");
-
-            _hotkeyMutexName = Program.TrayAppMutexPrefix + sanitizedHotkeyString;
+            _hotkeyMutexName = Program.TrayAppMutexPrefix + SanitizeMutexSegment(canonicalHotkey);
             bool createdNewMutex;
 
             try
@@ -63,245 +52,379 @@ namespace MatchKit.Tray
             }
             catch (Exception ex)
             {
-                LogThreadInfo($"[TrayApplicationContext] CRITICAL: Failed to create or acquire mutex '{_hotkeyMutexName}'. Exception: {ex}");
-                MessageBox.Show($"A critical error occurred while trying to initialize the hotkey exclusivity lock for '{hotkeyStringLiteral}'.\n\nError: {ex.Message}", "Mutex Creation Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                Environment.Exit(1);
-                return;
+                MessageBox.Show(
+                    $"Failed to initialize single-instance lock for hotkey '{canonicalHotkey}'.\n\nError: {ex.Message}",
+                    "MatchKit Startup Error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                throw;
             }
 
             if (!createdNewMutex)
             {
-                LogThreadInfo($"[TrayApplicationContext] Mutex '{_hotkeyMutexName}' already exists. Another instance with hotkey '{hotkeyStringLiteral}' is likely running.");
-                MessageBox.Show($"An instance of MatchKit.Tray with the hotkey '{hotkeyStringLiteral}' is already running.\nOnly one instance per hotkey is allowed.", "Instance Already Running", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                Environment.Exit(1);
-                return;
+                _hotkeyMutex.Dispose();
+                _hotkeyMutex = null;
+                MessageBox.Show(
+                    $"An instance of MatchKit.Tray with the hotkey '{canonicalHotkey}' is already running.\nOnly one instance per hotkey is allowed.",
+                    "MatchKit Already Running",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                throw new InvalidOperationException($"Another instance for hotkey '{canonicalHotkey}' is already running.");
             }
-            LogThreadInfo($"[TrayApplicationContext] Successfully acquired mutex '{_hotkeyMutexName}' for hotkey '{hotkeyStringLiteral}'.");
 
-            _orchestrator = new AutomationOrchestrator(debugMode);
             _config = new AutomationOrchestrator.AutomationConfig
             {
                 WindowIdentifier = windowIdentifier,
                 RegexPattern = regexPattern,
                 UrlTemplate = urlTemplate,
                 JsonKey = jsonKey,
-                DebugMode = debugMode
-            };
-            _hotkeyEnumInternal = hotkeyEnum;
-
-            InitializeTrayIcon(hotkeyStringLiteral);
-            RegisterHotkey();
-            LogThreadInfo("[TrayApplicationContext] Constructor finished successfully");
-        }
-
-        private void InitializeTrayIcon(string hotkeyStringForDisplay)
-        {
-            _trayIcon = new NotifyIcon
-            {
-                Icon = SystemIcons.Application,
-                Visible = true,
-                Text = "MatchKit.Tray - Press " + hotkeyStringForDisplay
+                DebugMode = debugMode,
+                RequestTimeout = requestTimeout ?? HttpUtilityService.DefaultTimeout
             };
 
-            ContextMenuStrip contextMenu = new ContextMenuStrip();
-
-            contextMenu.Items.Add("Show Configuration", null, ShowConfiguration);
-            contextMenu.Items.Add("Test Automation", null, async (s, e) => await ExecuteAutomation());
-            contextMenu.Items.Add("-");
-            contextMenu.Items.Add("Exit", null, Exit);
-
-            _trayIcon.ContextMenuStrip = contextMenu;
-            _trayIcon.DoubleClick += ShowConfiguration;
-        }
-
-        private void RegisterHotkey()
-        {
-            HotkeyForm hotkeyForm = new HotkeyForm(async () => await ExecuteAutomation(), _hotkeyEnumInternal, LogThreadInfo);
-            hotkeyForm.Show();
-            hotkeyForm.Hide();
-            _hiddenForm = hotkeyForm;
-        }
-
-        private string GetHotkeyDisplay()
-        {
-            string display = "";
-            if ((_hotkeyEnumInternal & Keys.Control) == Keys.Control) display += "Ctrl+";
-            if ((_hotkeyEnumInternal & Keys.Alt) == Keys.Alt) display += "Alt+";
-            if ((_hotkeyEnumInternal & Keys.Shift) == Keys.Shift) display += "Shift+";
-
-            Keys key = _hotkeyEnumInternal & ~Keys.Control & ~Keys.Alt & ~Keys.Shift;
-            display += key.ToString();
-
-            return display;
-        }
-
-        private void ShowConfiguration(object sender, EventArgs e)
-        {
-            string message = $"MatchKit.Tray Configuration:\n\n" +
-                             $"Window: {_config.WindowIdentifier}\n" +
-                             $"Regex: {_config.RegexPattern}\n" +
-                             $"URL: {_config.UrlTemplate ?? "(none)"}\n" +
-                             $"JSON Key: {_config.JsonKey ?? "(none)"}\n" +
-                             $"Hotkey: {GetHotkeyDisplay()}\n" +
-                             $"Debug Mode: {(_config.DebugMode ? "Enabled" : "Disabled")}";
-
-            MessageBox.Show(message, "MatchKit.Tray Configuration",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
-
-        private async Task ExecuteAutomation()
-        {
-            LogThreadInfo("[ExecuteAutomation] Method entered");
+            _orchestrator = new AutomationOrchestrator(debugMode, debugLog: LogDebug);
 
             try
             {
-                AutomationOrchestrator.AutomationResult result = await _orchestrator.ExecuteAsync(_config);
+                InitializeTrayIcon();
 
-                LogThreadInfo("[ExecuteAutomation] After await _orchestrator.ExecuteAsync");
-
-                if (!result.Success)
+                _hotkeyWindow = new GlobalHotkeyWindow(OnHotkeyPressed);
+                if (!_hotkeyWindow.TryRegister(_hotkeyBinding, out int win32Error))
                 {
-                    if (_config.DebugMode)
-                    {
-                        result.Error += $"\n\nThread Log:\n{_threadLog.ToString()}";
-                    }
-                    ShowBalloonTip("Unable to complete operation",
-                        GetUserFriendlyError(result.Error), ToolTipIcon.Error);
+                    string reason = win32Error == ErrorHotkeyAlreadyRegistered
+                        ? $"The hotkey '{canonicalHotkey}' is already registered by another application."
+                        : $"Windows could not register hotkey '{canonicalHotkey}' (Win32 error {win32Error}).";
+
+                    Dispose();
+                    MessageBox.Show(
+                        $"{reason}\n\nRun MatchKit.Tray with --config to choose a different hotkey.",
+                        "MatchKit Hotkey Registration Failed",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                    throw new InvalidOperationException(reason);
+                }
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+
+            LogDebug($"[TrayApplicationContext] Started with hotkey {canonicalHotkey}.");
+        }
+
+        private void InitializeTrayIcon()
+        {
+            _trayIconGraphic = AppIconLoader.LoadTrayIcon();
+            _contextMenu = new ContextMenuStrip();
+            _contextMenu.Items.Add("Show Configuration", null, ShowConfiguration);
+            _contextMenu.Items.Add("Test Automation", null, OnTestAutomationClicked);
+            _contextMenu.Items.Add("View Diagnostics / Last Error...", null, ShowDiagnostics);
+            _contextMenu.Items.Add(new ToolStripSeparator());
+            _contextMenu.Items.Add("Exit", null, Exit);
+
+            _trayIcon = new NotifyIcon
+            {
+                Icon = _trayIconGraphic,
+                Visible = true,
+                Text = _idleTooltip,
+                ContextMenuStrip = _contextMenu
+            };
+
+            _trayIcon.DoubleClick += ShowConfiguration;
+            _trayIcon.BalloonTipClicked += OnBalloonTipClicked;
+        }
+
+        private async void OnHotkeyPressed()
+        {
+            await ExecuteAutomationAsync(triggeredByHotkey: true);
+        }
+
+        private async void OnTestAutomationClicked(object? sender, EventArgs e)
+        {
+            await ExecuteAutomationAsync(triggeredByHotkey: false);
+        }
+
+        private void OnBalloonTipClicked(object? sender, EventArgs e)
+        {
+            if (_lastBalloonWasError)
+            {
+                ShowDiagnostics(sender, e);
+            }
+        }
+
+        private void ShowConfiguration(object? sender, EventArgs e)
+        {
+            MessageBox.Show(
+                BuildConfigurationSummary(),
+                "MatchKit Configuration",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+
+        private void ShowDiagnostics(object? sender, EventArgs e)
+        {
+            string report = _diagnostics.FormatReport(BuildConfigurationSummary());
+            using DiagnosticsForm dialog = new DiagnosticsForm(report);
+            dialog.ShowDialog();
+        }
+
+        private string BuildConfigurationSummary()
+        {
+            TimeSpan timeout = _config.RequestTimeout ?? HttpUtilityService.DefaultTimeout;
+            return $"MatchKit.Tray Configuration:\n" +
+                   $"  Window: {_config.WindowIdentifier}\n" +
+                   $"  Regex: {_config.RegexPattern}\n" +
+                   $"  URL Template: {(string.IsNullOrWhiteSpace(_config.UrlTemplate) ? "(none)" : _config.UrlTemplate)}\n" +
+                   $"  JSON Key: {(string.IsNullOrWhiteSpace(_config.JsonKey) ? "(none)" : _config.JsonKey)}\n" +
+                   $"  Hotkey: {_hotkeyBinding.ToDisplayString()}\n" +
+                   $"  Timeout: {timeout.TotalSeconds:0.#}s\n" +
+                   $"  Debug Mode: {(_config.DebugMode ? "Enabled" : "Disabled")}";
+        }
+
+        private async Task ExecuteAutomationAsync(bool triggeredByHotkey)
+        {
+            if (_disposed) return;
+
+            if (Interlocked.CompareExchange(ref _isExecuting, 1, 0) != 0)
+            {
+                LogDebug("[ExecuteAutomation] Ignored duplicate trigger while a request is already in flight.");
+                ShowBalloonTip(
+                    "MatchKit is busy",
+                    "A request is already in progress. Please wait for it to finish.",
+                    ToolTipIcon.Info,
+                    isError: false);
+                return;
+            }
+
+            try
+            {
+                SetTooltip("MatchKit - Working...");
+
+                AutomationOrchestrator.AutomationResult result = await _orchestrator
+                    .ExecuteAsync(_config, _shutdownCts.Token, LogDebug);
+
+                if (_disposed || _shutdownCts.IsCancellationRequested)
+                {
                     return;
                 }
 
-                _hiddenForm.Invoke(new Action(() =>
+                if (!result.Success)
                 {
-                    LogThreadInfo("[ExecuteAutomation] Inside Invoke block");
+                    _diagnostics.Record(result.ToDiagnosticEntry());
+                    LogDebug($"[ExecuteAutomation] Failed [{result.ErrorCode}] at {result.FailedStep}: {result.TechnicalDetail}");
 
-                    LogThreadInfo("[ExecuteAutomation] Before Clipboard.SetText");
-                    Clipboard.SetText(result.Value);
-                    LogThreadInfo("[ExecuteAutomation] After Clipboard.SetText");
+                    string userMessage = result.UserMessage ?? UserFriendlyErrors.GetMessage(result.ErrorCode);
+                    ShowBalloonTip(
+                        "Unable to complete operation",
+                        $"{userMessage} (Click for diagnostics)",
+                        ToolTipIcon.Error,
+                        isError: true);
+                    return;
+                }
 
-                    LogThreadInfo("[ExecuteAutomation] Before Thread.Sleep(100)");
-                    System.Threading.Thread.Sleep(100);
-                    LogThreadInfo("[ExecuteAutomation] After Thread.Sleep(100)");
+                string valueToPaste = result.Value ?? string.Empty;
+                if (string.IsNullOrEmpty(valueToPaste))
+                {
+                    DiagnosticEntry emptyEntry = new DiagnosticEntry(
+                        DateTime.UtcNow,
+                        false,
+                        AutomationStep.ClipboardPaste,
+                        AutomationErrorCode.EmptyResult,
+                        UserFriendlyErrors.GetMessage(AutomationErrorCode.EmptyResult),
+                        "Result value was empty before clipboard paste.",
+                        result.Duration);
+                    _diagnostics.Record(emptyEntry);
+                    ShowBalloonTip("Unable to complete operation", emptyEntry.UserMessage, ToolTipIcon.Error, isError: true);
+                    return;
+                }
 
-                    LogThreadInfo("[ExecuteAutomation] Before SendKeys.SendWait");
-                    SendKeys.SendWait("^v");
-                    LogThreadInfo("[ExecuteAutomation] After SendKeys.SendWait");
-                }));
+                if (triggeredByHotkey)
+                {
+                    await GlobalHotkeyWindow.WaitForModifiersReleasedAsync(
+                        _hotkeyBinding,
+                        TimeSpan.FromMilliseconds(400),
+                        _shutdownCts.Token);
+                }
 
-                ShowBalloonTip("Success", "Information pasted successfully", ToolTipIcon.Info);
+                try
+                {
+                    Clipboard.SetDataObject(valueToPaste, copy: true, retryTimes: 5, retryDelay: 40);
+                }
+                catch (ExternalException ex)
+                {
+                    DiagnosticEntry clipEntry = new DiagnosticEntry(
+                        DateTime.UtcNow,
+                        false,
+                        AutomationStep.ClipboardPaste,
+                        AutomationErrorCode.ClipboardError,
+                        UserFriendlyErrors.GetMessage(AutomationErrorCode.ClipboardError),
+                        $"Clipboard.SetText failed ({ex.GetType().Name}, HResult=0x{ex.HResult:X8}).",
+                        result.Duration);
+                    _diagnostics.Record(clipEntry);
+                    LogDebug($"[ExecuteAutomation] {clipEntry.TechnicalDetail}");
+                    ShowBalloonTip("Clipboard busy", clipEntry.UserMessage, ToolTipIcon.Error, isError: true);
+                    return;
+                }
+
+                await Task.Delay(50, _shutdownCts.Token);
+
+                if (_disposed || _shutdownCts.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                SendKeys.SendWait("^v");
+
+                _diagnostics.Record(result.ToDiagnosticEntry());
+                ShowBalloonTip("Success", "Information pasted successfully.", ToolTipIcon.Info, isError: false);
+            }
+            catch (OperationCanceledException)
+            {
+                LogDebug("[ExecuteAutomation] Operation cancelled during shutdown.");
             }
             catch (Exception ex)
             {
+                DiagnosticEntry entry = new DiagnosticEntry(
+                    DateTime.UtcNow,
+                    false,
+                    AutomationStep.ClipboardPaste,
+                    AutomationErrorCode.UnexpectedError,
+                    UserFriendlyErrors.GetMessage(AutomationErrorCode.UnexpectedError),
+                    $"Unexpected UI/paste error ({ex.GetType().Name}): {ex.Message}",
+                    TimeSpan.Zero);
+                _diagnostics.Record(entry);
+                LogDebug($"[ExecuteAutomation] Unhandled exception: {ex}");
+
                 if (_config.DebugMode)
                 {
-                    string errorWithLog = $"Error: {ex.Message}\n\nThread Log:\n{_threadLog.ToString()}";
-                    MessageBox.Show(errorWithLog, "MatchKit.Tray Error",
-                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(
+                        $"Error: {ex.Message}\n\n{entry.FormatLine()}",
+                        "MatchKit.Tray Error",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
                 }
                 else
                 {
-                    ShowBalloonTip("Error", "An unexpected error occurred", ToolTipIcon.Error);
+                    ShowBalloonTip(
+                        "Error",
+                        "An unexpected error occurred. Click for diagnostics.",
+                        ToolTipIcon.Error,
+                        isError: true);
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _isExecuting, 0);
+                if (!_disposed)
+                {
+                    SetTooltip(_idleTooltip);
                 }
             }
         }
 
-        private string GetUserFriendlyError(string technicalError)
+        private void ShowBalloonTip(string title, string text, ToolTipIcon icon, bool isError)
         {
-            if (technicalError.Contains("Could not find window"))
-                return "Window not found - please check the application is running";
-
-            if (technicalError.Contains("No match found"))
-                return "Unable to find the requested information";
-
-            if (technicalError.Contains("Error calling URL"))
-                return "Unable to retrieve data from server";
-
-            if (technicalError.Contains("Error parsing JSON"))
-                return "Server returned unexpected data format";
-
-            if (technicalError.Contains("JSON key/path") && technicalError.Contains("not found"))
-                return "Information not found in server response";
-
-            return "Unable to complete the operation";
+            if (_disposed || _trayIcon == null) return;
+            _lastBalloonWasError = isError;
+            _trayIcon.ShowBalloonTip(4000, title, text, icon);
         }
 
-        private void ShowBalloonTip(string title, string text, ToolTipIcon icon)
+        private void SetTooltip(string text)
         {
-            _trayIcon.ShowBalloonTip(3000, title, text, icon);
+            if (_disposed || _trayIcon == null) return;
+            _trayIcon.Text = TruncateTooltip(text);
         }
 
-        private void Exit(object sender, EventArgs e)
+        private static string TruncateTooltip(string text)
         {
-            _trayIcon.Visible = false;
-            _hiddenForm?.Close();
+            if (string.IsNullOrEmpty(text)) return "MatchKit";
+            return text.Length <= MaxNotifyIconTextLength
+                ? text
+                : text.Substring(0, MaxNotifyIconTextLength - 3) + "...";
+        }
+
+        private static string SanitizeMutexSegment(string hotkey)
+        {
+            char[] chars = hotkey.ToCharArray();
+            for (int i = 0; i < chars.Length; i++)
+            {
+                if (!char.IsLetterOrDigit(chars[i]) && chars[i] != '_')
+                {
+                    chars[i] = '_';
+                }
+            }
+            return new string(chars);
+        }
+
+        private void Exit(object? sender, EventArgs e)
+        {
+            if (!_shutdownCts.IsCancellationRequested)
+            {
+                _shutdownCts.Cancel();
+            }
+
+            if (_trayIcon != null)
+            {
+                _trayIcon.Visible = false;
+            }
+
             Application.Exit();
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
+            if (!_disposed && disposing)
             {
-                _trayIcon?.Dispose();
-                _hiddenForm?.Dispose();
+                _disposed = true;
 
-                try
+                if (!_shutdownCts.IsCancellationRequested)
                 {
-                    _hotkeyMutex?.ReleaseMutex();
+                    _shutdownCts.Cancel();
                 }
-                catch (ApplicationException ex)
+
+                _hotkeyWindow?.Dispose();
+                _hotkeyWindow = null;
+
+                if (_trayIcon != null)
                 {
-                    LogThreadInfo($"[TrayApplicationContext] Warning: Exception when trying to release mutex '{_hotkeyMutexName}': {ex.Message}");
+                    _trayIcon.Visible = false;
+                    _trayIcon.Dispose();
+                    _trayIcon = null;
                 }
-                _hotkeyMutex?.Dispose();
-                LogThreadInfo($"[TrayApplicationContext] Mutex '{_hotkeyMutexName}' released and disposed.");
+
+                _contextMenu?.Dispose();
+                _contextMenu = null;
+
+                _trayIconGraphic?.Dispose();
+                _trayIconGraphic = null;
+
+                if (_hotkeyMutex != null)
+                {
+                    try
+                    {
+                        _hotkeyMutex.ReleaseMutex();
+                    }
+                    catch (ApplicationException ex)
+                    {
+                        LogDebug($"[TrayApplicationContext] Mutex release warning for '{_hotkeyMutexName}': {ex.Message}");
+                    }
+                    _hotkeyMutex.Dispose();
+                    _hotkeyMutex = null;
+                }
+
+                _shutdownCts.Dispose();
             }
+
             base.Dispose(disposing);
         }
 
-        private void LogThreadInfo(string message)
+        private void LogDebug(string message)
         {
-            string logEntry = $"{message} - Thread: {Thread.CurrentThread.ManagedThreadId}, Apartment: {Thread.CurrentThread.GetApartmentState()}";
-            _threadLog.AppendLine(logEntry);
-            if (_debugModeInternal) Console.WriteLine(logEntry);
-        }
-    }
-
-    internal class HotkeyForm : Form
-    {
-        private readonly Func<Task> _hotkeyAction;
-        private Keys _keyToRegister;
-        private Action<string> _logThreadInfoAction;
-
-        public HotkeyForm(Func<Task> hotkeyAction, Keys keyToRegister, Action<string> logThreadInfoAction)
-        {
-            _hotkeyAction = hotkeyAction;
-            _keyToRegister = keyToRegister;
-            _logThreadInfoAction = logThreadInfoAction;
-            WindowState = FormWindowState.Minimized;
-            ShowInTaskbar = false;
-        }
-
-        protected override void OnLoad(EventArgs e)
-        {
-            base.OnLoad(e);
-            _logThreadInfoAction("[HotkeyForm] OnLoad entered");
-            Form1.RegisterHotKey(this, _keyToRegister);
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            base.WndProc(ref m);
-
-            if (m.Msg == Form1.WM_HOTKEY)
+            if (_config.DebugMode)
             {
-                _logThreadInfoAction("[HotkeyForm] WndProc entered");
-                Task.Run(_hotkeyAction);
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] {message}");
             }
-        }
-
-        protected override void OnFormClosing(FormClosingEventArgs e)
-        {
-            Form1.UnregisterHotKey(this);
-            base.OnFormClosing(e);
         }
     }
 }

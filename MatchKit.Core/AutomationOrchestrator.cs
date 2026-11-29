@@ -1,145 +1,257 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace MatchKit.Core
 {
     /// <summary>
     /// Orchestrates the complete automation workflow: text extraction, URL calling, and JSON parsing.
-    /// This class provides a unified interface that can be used by both console and tray applications.
+    /// Used by both console and tray applications.
     /// </summary>
     public class AutomationOrchestrator
     {
-        private readonly TextAutomationService _automationService;
-        public TextAutomationService AutomationService => _automationService;
+        private readonly ITextExtractor _textExtractor;
+        private readonly HttpUtilityService _httpService;
+        private readonly Action<string>? _defaultDebugLog;
 
-        public AutomationOrchestrator(bool debugMode = false)
+        public ITextExtractor AutomationService => _textExtractor;
+
+        public AutomationOrchestrator(
+            bool debugMode = false,
+            ITextExtractor? textExtractor = null,
+            HttpUtilityService? httpService = null,
+            Action<string>? debugLog = null)
         {
-            TextAutomationService.DebugMode = debugMode;
-            _automationService = new TextAutomationService();
+            _defaultDebugLog = debugLog ?? (debugMode ? (Action<string>)Console.WriteLine : null);
+            _textExtractor = textExtractor ?? new TextAutomationService(debugMode);
+            _httpService = httpService ?? HttpUtilityService.Shared;
         }
 
-        /// <summary>
-        /// Configuration for an automation run
-        /// </summary>
         public class AutomationConfig
         {
-            public string WindowIdentifier { get; set; }
-            public string RegexPattern { get; set; }
-            public string UrlTemplate { get; set; }
-            public string JsonKey { get; set; }
+            public string WindowIdentifier { get; set; } = string.Empty;
+            public string RegexPattern { get; set; } = string.Empty;
+            public string? UrlTemplate { get; set; }
+            public string? JsonKey { get; set; }
             public bool DebugMode { get; set; }
+            public TimeSpan? RequestTimeout { get; set; }
         }
 
-        /// <summary>
-        /// Result of an automation run
-        /// </summary>
         public class AutomationResult
         {
             public bool Success { get; set; }
-            public string Value { get; set; }
-            public string Error { get; set; }
-            public string ExtractedText { get; set; }
-            public string RawResponse { get; set; }
+            public string? Value { get; set; }
+            public string? Error { get; set; }
+            public AutomationErrorCode ErrorCode { get; set; }
+            public AutomationStep FailedStep { get; set; }
+            public string? UserMessage { get; set; }
+            public string? TechnicalDetail { get; set; }
+            public int? HttpStatusCode { get; set; }
+            public string? ExtractedText { get; set; }
+            public string? RawResponse { get; set; }
+            public TimeSpan Duration { get; set; }
+
+            public DiagnosticEntry ToDiagnosticEntry(DateTime? timestampUtc = null)
+            {
+                return new DiagnosticEntry(
+                    timestampUtc ?? DateTime.UtcNow,
+                    Success,
+                    FailedStep,
+                    ErrorCode,
+                    UserMessage ?? (Success ? "Success" : Error ?? "Unknown error"),
+                    TechnicalDetail ?? (Success ? "Completed successfully." : Error ?? "Unknown error"),
+                    Duration);
+            }
         }
 
-        /// <summary>
-        /// Execute the complete automation workflow
-        /// </summary>
-        public async Task<AutomationResult> ExecuteAsync(AutomationConfig config)
+        public async Task<AutomationResult> ExecuteAsync(
+            AutomationConfig config,
+            CancellationToken cancellationToken = default,
+            Action<string>? debugLog = null)
         {
-            AutomationResult result = new AutomationResult();
+            Stopwatch sw = Stopwatch.StartNew();
+            Action<string>? logger = debugLog ?? (config?.DebugMode == true ? (_defaultDebugLog ?? Console.WriteLine) : _defaultDebugLog);
+
+            if (config == null ||
+                string.IsNullOrWhiteSpace(config.WindowIdentifier) ||
+                string.IsNullOrWhiteSpace(config.RegexPattern))
+            {
+                return Fail(
+                    sw,
+                    AutomationErrorCode.InvalidConfiguration,
+                    AutomationStep.Validation,
+                    "Window identifier and regex pattern are required.");
+            }
 
             try
             {
-                // Step 1: Extract text using regex
-                if (config.DebugMode) Console.WriteLine($"[AutomationOrchestrator] Processing window: {config.WindowIdentifier} with regex: {config.RegexPattern}");
+                cancellationToken.ThrowIfCancellationRequested();
+                logger?.Invoke($"[AutomationOrchestrator] Starting run for window '{config.WindowIdentifier}' with regex '{config.RegexPattern}'");
 
-                (string? matchedText, string? extractError) = await _automationService.ExtractAndMatchAsync(config.WindowIdentifier, config.RegexPattern);
+                // Step 1: Extract and match text from target window
+                TextExtractionResult extraction = await _textExtractor
+                    .ExtractAndMatchAsync(config.WindowIdentifier, config.RegexPattern, logger, cancellationToken)
+                    .ConfigureAwait(false);
 
-                if (extractError != null)
+                if (!extraction.Success || extraction.MatchedText == null)
                 {
-                    result.Success = false;
-                    result.Error = extractError;
-                    return result;
+                    return Fail(
+                        sw,
+                        extraction.ErrorCode != AutomationErrorCode.None ? extraction.ErrorCode : AutomationErrorCode.RegexNoMatch,
+                        extraction.FailedStep != AutomationStep.None ? extraction.FailedStep : AutomationStep.RegexMatch,
+                        extraction.TechnicalDetail ?? "Failed to extract matching text from window.");
                 }
 
-                if (matchedText == null)
+                string value = extraction.MatchedText;
+                string? rawResponse = null;
+
+                // Step 2: Optional HTTP request
+                if (!string.IsNullOrWhiteSpace(config.UrlTemplate))
                 {
-                    result.Success = false;
-                    result.Error = "No match found";
-                    return result;
-                }
+                    string urlTemplate = config.UrlTemplate!;
+                    string actualUrl = urlTemplate.Replace("$1", Uri.EscapeDataString(extraction.MatchedText));
 
-                result.ExtractedText = matchedText;
-                result.Value = matchedText; // Default to extracted text
+                    HttpFetchResult httpResult = await _httpService
+                        .GetUrlContentAsync(actualUrl, urlTemplate, config.RequestTimeout, logger, cancellationToken)
+                        .ConfigureAwait(false);
 
-                // Step 2: Call URL if provided
-                if (!string.IsNullOrEmpty(config.UrlTemplate))
-                {
-                    if (config.DebugMode) Console.WriteLine($"[AutomationOrchestrator] URL template provided: {config.UrlTemplate}");
-
-                    string actualUrl = config.UrlTemplate.Replace("$1", Uri.EscapeDataString(matchedText));
-                    if (config.DebugMode) Console.WriteLine($"[AutomationOrchestrator] Calling URL: {actualUrl}");
-
-                    (string? responseBody, string? httpError) = await HttpUtilityService.GetUrlContentAsync(actualUrl);
-
-                    if (httpError != null)
+                    if (!httpResult.Success)
                     {
-                        result.Success = false;
-                        result.Error = $"Error calling URL: {httpError}";
-                        return result;
+                        return Fail(
+                            sw,
+                            httpResult.ErrorCode,
+                            AutomationStep.HttpRequest,
+                            httpResult.TechnicalDetail ?? "HTTP request failed.",
+                            httpResult.StatusCode);
                     }
 
-                    result.RawResponse = responseBody;
-                    result.Value = responseBody; // Update to response body
+                    rawResponse = httpResult.ResponseBody ?? string.Empty;
+                    value = rawResponse;
 
-                    // Step 3: Extract JSON value if key provided
-                    if (!string.IsNullOrEmpty(config.JsonKey) && !string.IsNullOrEmpty(responseBody))
+                    // Step 3: Optional JSON extraction (supports both root objects and root arrays)
+                    if (!string.IsNullOrWhiteSpace(config.JsonKey))
                     {
+                        string jsonKey = config.JsonKey!;
+                        if (string.IsNullOrWhiteSpace(rawResponse))
+                        {
+                            return Fail(
+                                sw,
+                                AutomationErrorCode.JsonParseError,
+                                AutomationStep.JsonExtraction,
+                                $"Server returned an empty response body when extracting JSON key '{jsonKey}'.");
+                        }
+
                         try
                         {
-                            JObject jObject = JObject.Parse(responseBody);
-                            JToken token = jObject.SelectToken(config.JsonKey);
+                            JToken root = JToken.Parse(rawResponse);
+                            JToken? token = root.SelectToken(jsonKey);
 
-                            if (token != null)
+                            if (token == null || token.Type == JTokenType.Null)
                             {
-                                result.Value = token.ToString();
+                                return Fail(
+                                    sw,
+                                    AutomationErrorCode.JsonKeyNotFound,
+                                    AutomationStep.JsonExtraction,
+                                    $"JSON key/path '{jsonKey}' was not found in server response.");
                             }
-                            else
-                            {
-                                result.Success = false;
-                                result.Error = $"JSON key/path '{config.JsonKey}' not found in the response";
-                                return result;
-                            }
+
+                            value = token.ToString();
                         }
-                        catch (Exception ex)
+                        catch (JsonReaderException ex)
                         {
-                            result.Success = false;
-                            result.Error = $"Error parsing JSON response: {ex.Message}";
-                            return result;
+                            // Omit ex.Message to avoid leaking response body snippets (potential PHI) into diagnostics.
+                            return Fail(
+                                sw,
+                                AutomationErrorCode.JsonParseError,
+                                AutomationStep.JsonExtraction,
+                                $"Server response was not valid JSON (line {ex.LineNumber}, position {ex.LinePosition}).");
+                        }
+                        catch (JsonException)
+                        {
+                            return Fail(
+                                sw,
+                                AutomationErrorCode.JsonParseError,
+                                AutomationStep.JsonExtraction,
+                                $"Failed to evaluate JSON key/path '{jsonKey}'.");
                         }
                     }
                 }
 
-                result.Success = true;
-                return result;
+                if (string.IsNullOrEmpty(value))
+                {
+                    AutomationStep emptyStep = string.IsNullOrWhiteSpace(config.UrlTemplate)
+                        ? AutomationStep.RegexMatch
+                        : (string.IsNullOrWhiteSpace(config.JsonKey) ? AutomationStep.HttpRequest : AutomationStep.JsonExtraction);
+
+                    return Fail(
+                        sw,
+                        AutomationErrorCode.EmptyResult,
+                        emptyStep,
+                        "The automation completed without error, but produced an empty value.");
+                }
+
+                sw.Stop();
+                return new AutomationResult
+                {
+                    Success = true,
+                    Value = value,
+                    ExtractedText = extraction.MatchedText,
+                    RawResponse = rawResponse,
+                    ErrorCode = AutomationErrorCode.None,
+                    FailedStep = AutomationStep.None,
+                    UserMessage = UserFriendlyErrors.GetMessage(AutomationErrorCode.None),
+                    TechnicalDetail = $"Completed successfully ({value.Length} chars).",
+                    Duration = sw.Elapsed
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                return Fail(
+                    sw,
+                    AutomationErrorCode.Cancelled,
+                    AutomationStep.None,
+                    "Operation was cancelled.");
             }
             catch (Exception ex)
             {
-                result.Success = false;
-                result.Error = $"Unexpected error: {ex.Message}";
-                if (config.DebugMode) Console.WriteLine($"[AutomationOrchestrator] Exception caught: {ex}");
-                return result;
+                logger?.Invoke($"[AutomationOrchestrator] Exception caught: {ex}");
+                return Fail(
+                    sw,
+                    AutomationErrorCode.UnexpectedError,
+                    AutomationStep.None,
+                    $"Unexpected error ({ex.GetType().Name}): {ex.Message}");
             }
         }
 
-        /// <summary>
-        /// List available windows (wrapper for TextAutomationService)
-        /// </summary>
-        public void ListAvailableWindows()
+        public IReadOnlyList<WindowInfo> ListAvailableWindows(Action<string>? debugLog = null)
         {
-            _automationService.ListAvailableWindows();
+            return _textExtractor.ListAvailableWindows(debugLog ?? _defaultDebugLog);
+        }
+
+        private static AutomationResult Fail(
+            Stopwatch sw,
+            AutomationErrorCode code,
+            AutomationStep step,
+            string technicalDetail,
+            int? httpStatusCode = null)
+        {
+            sw.Stop();
+            string userMessage = UserFriendlyErrors.GetMessage(code, httpStatusCode);
+            return new AutomationResult
+            {
+                Success = false,
+                ErrorCode = code,
+                FailedStep = step,
+                UserMessage = userMessage,
+                Error = userMessage,
+                TechnicalDetail = technicalDetail,
+                HttpStatusCode = httpStatusCode,
+                Duration = sw.Elapsed
+            };
         }
     }
 }

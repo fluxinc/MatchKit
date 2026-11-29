@@ -1,43 +1,280 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
+#if NETFRAMEWORK
 using System.Windows.Automation;
-using System.Net.Http; // Added for HttpClient
-// Note: System.Windows.Forms should not be referenced here for core logic if it's to be truly shareable outside WinForms contexts.
+#endif
 
 namespace MatchKit.Core
 {
-    public class TextAutomationService
+    public sealed class WindowInfo
     {
-        public static bool DebugMode { get; set; } = false;
+        public string Title { get; }
+        public string ProcessName { get; }
+        public int ProcessId { get; }
 
-        private AutomationElement FindWindow(string identifier)
+        public WindowInfo(string title, string processName, int processId)
         {
-            if (DebugMode) Console.WriteLine($"[CoreSvc] Attempting to find window with identifier: `{identifier}`");
+            Title = title;
+            ProcessName = processName;
+            ProcessId = processId;
+        }
+    }
+
+    public sealed class TextExtractionResult
+    {
+        public bool Success { get; }
+        public string? MatchedText { get; }
+        public AutomationErrorCode ErrorCode { get; }
+        public AutomationStep FailedStep { get; }
+        public string? TechnicalDetail { get; }
+        public string? UserMessage { get; }
+
+        private TextExtractionResult(
+            bool success,
+            string? matchedText,
+            AutomationErrorCode errorCode,
+            AutomationStep failedStep,
+            string? technicalDetail,
+            string? userMessage)
+        {
+            Success = success;
+            MatchedText = matchedText;
+            ErrorCode = errorCode;
+            FailedStep = failedStep;
+            TechnicalDetail = technicalDetail;
+            UserMessage = userMessage;
+        }
+
+        public static TextExtractionResult Ok(string matchedText) =>
+            new TextExtractionResult(true, matchedText, AutomationErrorCode.None, AutomationStep.None, null, null);
+
+        public static TextExtractionResult Fail(
+            AutomationErrorCode errorCode,
+            AutomationStep failedStep,
+            string technicalDetail) =>
+            new TextExtractionResult(
+                false,
+                null,
+                errorCode,
+                failedStep,
+                technicalDetail,
+                UserFriendlyErrors.GetMessage(errorCode));
+    }
+
+    public interface ITextExtractor
+    {
+        Task<TextExtractionResult> ExtractAndMatchAsync(
+            string windowIdentifier,
+            string regexPattern,
+            Action<string>? debugLog = null,
+            CancellationToken cancellationToken = default);
+
+        IReadOnlyList<WindowInfo> ListAvailableWindows(Action<string>? debugLog = null);
+    }
+
+    public class TextAutomationService : ITextExtractor
+    {
+        public static readonly TimeSpan DefaultRegexTimeout = TimeSpan.FromSeconds(2);
+
+        private readonly bool _debugMode;
+
+        public TextAutomationService(bool debugMode = false)
+        {
+            _debugMode = debugMode;
+        }
+
+        /// <summary>
+        /// Pure helper that validates and applies a regex against extracted text with a bounded timeout.
+        /// </summary>
+        public static TextExtractionResult MatchText(
+            string? allText,
+            string regexPattern,
+            TimeSpan? regexTimeout = null,
+            Action<string>? debugLog = null)
+        {
+            Regex regex;
+            try
+            {
+                regex = new Regex(
+                    regexPattern,
+                    RegexOptions.Multiline | RegexOptions.IgnoreCase,
+                    regexTimeout ?? DefaultRegexTimeout);
+            }
+            catch (ArgumentException ex)
+            {
+                debugLog?.Invoke($"[CoreSvc] Invalid regex pattern: {ex.Message}");
+                return TextExtractionResult.Fail(
+                    AutomationErrorCode.InvalidRegex,
+                    AutomationStep.Validation,
+                    $"Invalid regex pattern: {ex.Message}");
+            }
+
+            if (string.IsNullOrWhiteSpace(allText))
+            {
+                return TextExtractionResult.Fail(
+                    AutomationErrorCode.NoTextExtracted,
+                    AutomationStep.TextExtraction,
+                    "No readable text was extracted from the target window.");
+            }
+
+            try
+            {
+                Match m = regex.Match(allText);
+                if (m.Success)
+                {
+                    string result = m.Groups.Count > 1 && !string.IsNullOrEmpty(m.Groups[1].Value)
+                        ? m.Groups[1].Value
+                        : m.Value;
+                    debugLog?.Invoke($"[CoreSvc] Match found (length {result.Length}).");
+                    return TextExtractionResult.Ok(result);
+                }
+
+                debugLog?.Invoke("[CoreSvc] No match found.");
+                return TextExtractionResult.Fail(
+                    AutomationErrorCode.RegexNoMatch,
+                    AutomationStep.RegexMatch,
+                    $"Regex pattern '{regexPattern}' did not match extracted window text.");
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                debugLog?.Invoke("[CoreSvc] Regex matching timed out.");
+                return TextExtractionResult.Fail(
+                    AutomationErrorCode.RegexTimeout,
+                    AutomationStep.RegexMatch,
+                    $"Regex matching timed out after {(regexTimeout ?? DefaultRegexTimeout).TotalSeconds:0.#}s.");
+            }
+        }
+
+        /// <summary>
+        /// Runs all UI Automation work inside a single background (MTA) thread so AutomationElement never crosses onto an STA UI thread.
+        /// </summary>
+        public Task<TextExtractionResult> ExtractAndMatchAsync(
+            string windowIdentifier,
+            string regexPattern,
+            Action<string>? debugLog = null,
+            CancellationToken cancellationToken = default)
+        {
+#if NETFRAMEWORK
+            Action<string>? logger = debugLog ?? (_debugMode ? (Action<string>)Console.WriteLine : null);
+
+            // Fail fast on invalid regex before walking the UI tree.
+            try
+            {
+                _ = new Regex(regexPattern, RegexOptions.Multiline | RegexOptions.IgnoreCase, DefaultRegexTimeout);
+            }
+            catch (ArgumentException ex)
+            {
+                logger?.Invoke($"[CoreSvc] Invalid regex pattern: {ex.Message}");
+                return Task.FromResult(TextExtractionResult.Fail(
+                    AutomationErrorCode.InvalidRegex,
+                    AutomationStep.Validation,
+                    $"Invalid regex pattern: {ex.Message}"));
+            }
+
+            return Task.Run(() => ExtractAndMatchSync(windowIdentifier, regexPattern, logger, cancellationToken), cancellationToken);
+#else
+            throw new PlatformNotSupportedException("UI Automation extraction is only supported on Windows (.NET Framework 4.8).");
+#endif
+        }
+
+#if NETFRAMEWORK
+        private TextExtractionResult ExtractAndMatchSync(
+            string windowIdentifier,
+            string regexPattern,
+            Action<string>? debugLog,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            debugLog?.Invoke($"[CoreSvc] Attempting extraction: Window '{windowIdentifier}', Regex: '{regexPattern}'");
+
+            AutomationElement? targetWindow = FindWindow(windowIdentifier, debugLog, cancellationToken);
+            if (targetWindow == null)
+            {
+                return TextExtractionResult.Fail(
+                    AutomationErrorCode.WindowNotFound,
+                    AutomationStep.WindowLookup,
+                    $"Target window matching '{windowIdentifier}' was not found.");
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string allText = GetTextFromElement(targetWindow, debugLog, cancellationToken);
+            return MatchText(allText, regexPattern, DefaultRegexTimeout, debugLog);
+        }
+
+        private static AutomationElement? FindWindow(
+            string identifier,
+            Action<string>? debugLog,
+            CancellationToken cancellationToken)
+        {
+            debugLog?.Invoke($"[CoreSvc] Attempting to find window with identifier: `{identifier}`");
+
+            Regex? titleRegex = null;
+            try
+            {
+                titleRegex = new Regex(identifier, RegexOptions.IgnoreCase, DefaultRegexTimeout);
+            }
+            catch (ArgumentException ex)
+            {
+                debugLog?.Invoke($"[CoreSvc] Identifier '{identifier}' is not a valid regex ({ex.Message}); will try literal/process matching.");
+            }
 
             AutomationElementCollection windows = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
             foreach (AutomationElement windowElement in windows)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    if (windowElement == null || string.IsNullOrEmpty(windowElement.Current.Name) ||
-                        windowElement.Current.IsOffscreen)
+                    if (windowElement == null) continue;
+                    string windowName = windowElement.Current.Name;
+                    if (string.IsNullOrEmpty(windowName) || windowElement.Current.IsOffscreen)
                         continue;
-                    if (!Regex.IsMatch(windowElement.Current.Name, identifier, RegexOptions.IgnoreCase)) 
-                        continue;
-                    if (DebugMode) Console.WriteLine($"[CoreSvc] Found window by title regex: {windowElement.Current.Name}");
+
+                    bool matched = false;
+                    if (titleRegex != null)
+                    {
+                        try
+                        {
+                            matched = titleRegex.IsMatch(windowName);
+                        }
+                        catch (RegexMatchTimeoutException)
+                        {
+                            matched = false;
+                        }
+                    }
+                    else
+                    {
+                        matched = windowName.IndexOf(identifier, StringComparison.OrdinalIgnoreCase) >= 0;
+                    }
+
+                    if (!matched) continue;
+
+                    debugLog?.Invoke($"[CoreSvc] Found window by title match (PID: {windowElement.Current.ProcessId}).");
                     return windowElement;
                 }
                 catch (ElementNotAvailableException)
                 {
                     continue;
                 }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    debugLog?.Invoke($"[CoreSvc] Skipping window during title scan: {ex.Message}");
+                }
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             try
             {
-                // Remove .exe if present, as GetProcessesByName expects the name without extension
                 string processNameForSearch = identifier;
                 if (identifier.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 {
@@ -45,182 +282,185 @@ namespace MatchKit.Core
                 }
 
                 Process[] processes = Process.GetProcessesByName(processNameForSearch);
-                if (processes.Length > 0)
+                try
                 {
                     foreach (Process p in processes)
                     {
-                        if (p.MainWindowHandle == IntPtr.Zero) continue;
-                        
-                        AutomationElement window = AutomationElement.FromHandle(p.MainWindowHandle);
-                        if (window == null || string.IsNullOrEmpty(window.Current.Name)) continue;
-                        
-                        if (DebugMode) Console.WriteLine($"[CoreSvc] Found window by process name: {window.Current.Name} (PID: {p.Id})");
-                        return window;
+                        cancellationToken.ThrowIfCancellationRequested();
+                        try
+                        {
+                            IntPtr handle = p.MainWindowHandle;
+                            if (handle == IntPtr.Zero) continue;
+
+                            AutomationElement? window = AutomationElement.FromHandle(handle);
+                            if (window == null || string.IsNullOrEmpty(window.Current.Name)) continue;
+
+                            debugLog?.Invoke($"[CoreSvc] Found window by process name '{processNameForSearch}' (PID: {p.Id}).");
+                            return window;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            debugLog?.Invoke($"[CoreSvc] Skipping process candidate during lookup: {ex.Message}");
+                        }
+                    }
+                }
+                finally
+                {
+                    foreach (Process p in processes)
+                    {
+                        p.Dispose();
                     }
                 }
             }
             catch (ArgumentException ex)
             {
-                if (DebugMode) Console.WriteLine($"[CoreSvc] Error finding process by name '{identifier}': {ex.Message}. This identifier may be invalid for process name matching.");
+                debugLog?.Invoke($"[CoreSvc] Error finding process by name '{identifier}': {ex.Message}");
             }
-            if (DebugMode) Console.WriteLine($"[CoreSvc] Window '{identifier}' not found.");
+
+            debugLog?.Invoke($"[CoreSvc] Window '{identifier}' not found.");
             return null;
         }
 
-        private static string GetTextFromElement(AutomationElement element)
+        private static string GetTextFromElement(
+            AutomationElement element,
+            Action<string>? debugLog,
+            CancellationToken cancellationToken)
         {
             if (element == null)
             {
-                if (DebugMode) Console.WriteLine("[CoreSvc.GetText] Element is null, returning empty string.");
+                debugLog?.Invoke("[CoreSvc.GetText] Element is null, returning empty string.");
                 return string.Empty;
             }
 
-            if (DebugMode) Console.WriteLine($"[CoreSvc.GetText] Processing element: {element.Current.Name} (ClassName: {element.Current.ClassName}, ControlType: {element.Current.LocalizedControlType})");
-            string accumulatedText = "";
+            StringBuilder accumulated = new StringBuilder();
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+
+            void AppendUnique(string? candidate)
+            {
+                if (string.IsNullOrWhiteSpace(candidate)) return;
+                string trimmed = candidate!.Trim();
+                if (trimmed.Length > 0 && seen.Add(trimmed))
+                {
+                    if (accumulated.Length > 0) accumulated.Append('\n');
+                    accumulated.Append(trimmed);
+                }
+            }
+
             try
             {
                 if (element.TryGetCurrentPattern(TextPattern.Pattern, out object textPatternObj))
                 {
-                    TextPattern textPattern = (TextPattern)textPatternObj;
-                    string text = textPattern.DocumentRange.GetText(-1).Trim();
-                    if (DebugMode) Console.WriteLine($"[CoreSvc.GetText] Main element TextPattern: '{text}'");
-                    if (!string.IsNullOrEmpty(text)) accumulatedText += text + "\n";
+                    string? text = ((TextPattern)textPatternObj).DocumentRange?.GetText(-1);
+                    AppendUnique(text);
                 }
                 else if (element.TryGetCurrentPattern(ValuePattern.Pattern, out object valuePatternObj))
                 {
-                    ValuePattern valuePattern = (ValuePattern)valuePatternObj;
-                    string value = valuePattern.Current.Value.Trim();
-                    if (DebugMode) Console.WriteLine($"[CoreSvc.GetText] Main element ValuePattern: '{value}'");
-                    if (!string.IsNullOrEmpty(value)) accumulatedText += value + "\n";
-                }
-                else if (!string.IsNullOrEmpty(element.Current.Name))
-                {
-                    string name = element.Current.Name.Trim();
-                    if (DebugMode) Console.WriteLine($"[CoreSvc.GetText] Main element Name property: '{name}'");
-                    if (!string.IsNullOrEmpty(name)) accumulatedText += name + "\n";
+                    string? value = ((ValuePattern)valuePatternObj).Current.Value;
+                    AppendUnique(value);
                 }
                 else
                 {
-                    if (DebugMode) Console.WriteLine("[CoreSvc.GetText] Main element: No TextPattern, ValuePattern, or Name found.");
+                    AppendUnique(element.Current.Name);
                 }
 
-                if (DebugMode) Console.WriteLine("[CoreSvc.GetText] Attempting to get text from descendants...");
+                cancellationToken.ThrowIfCancellationRequested();
+                debugLog?.Invoke("[CoreSvc.GetText] Querying descendant elements...");
                 AutomationElementCollection children = element.FindAll(TreeScope.Descendants, Condition.TrueCondition);
-                if (DebugMode) Console.WriteLine($"[CoreSvc.GetText] Found {children.Count} descendants.");
+                debugLog?.Invoke($"[CoreSvc.GetText] Found {children.Count} descendants.");
+
                 foreach (AutomationElement child in children)
                 {
-                    string childTextValue = "";
+                    cancellationToken.ThrowIfCancellationRequested();
                     try
                     {
                         if (child.TryGetCurrentPattern(TextPattern.Pattern, out object childTextPatternObj))
                         {
-                            childTextValue = ((TextPattern)childTextPatternObj).DocumentRange.GetText(-1).Trim();
-                            if (DebugMode && !string.IsNullOrEmpty(childTextValue)) Console.WriteLine($"[CoreSvc.GetText] Child TextPattern ({child.Current.Name}): '{childTextValue}'");
+                            string? text = ((TextPattern)childTextPatternObj).DocumentRange?.GetText(-1);
+                            AppendUnique(text);
                         }
                         else if (child.TryGetCurrentPattern(ValuePattern.Pattern, out object childValuePatternObj))
                         {
-                            childTextValue = ((ValuePattern)childValuePatternObj).Current.Value.Trim();
-                            if (DebugMode && !string.IsNullOrEmpty(childTextValue)) Console.WriteLine($"[CoreSvc.GetText] Child ValuePattern ({child.Current.Name}): '{childTextValue}'");
+                            string? value = ((ValuePattern)childValuePatternObj).Current.Value;
+                            AppendUnique(value);
                         }
-                        else if (!string.IsNullOrEmpty(child.Current.Name))
+                        else
                         {
-                           childTextValue = child.Current.Name.Trim();
-                           if (DebugMode && !string.IsNullOrEmpty(childTextValue)) Console.WriteLine($"[CoreSvc.GetText] Child Name property ({child.Current.Name}): '{childTextValue}'");
-                        }
-
-                        if (!string.IsNullOrEmpty(childTextValue) && !accumulatedText.Contains(childTextValue))
-                        {
-                            accumulatedText += childTextValue + "\n";
+                            AppendUnique(child.Current.Name);
                         }
                     }
                     catch (ElementNotAvailableException)
                     {
-                        if (DebugMode) Console.WriteLine($"[CoreSvc.GetText] Child element became unavailable: {child?.Current.Name ?? "N/A"}");
-                        continue;
+                        // Do not touch child.Current.* here — element is already unavailable.
+                        debugLog?.Invoke("[CoreSvc.GetText] Skipping element that became unavailable.");
                     }
                     catch (Exception ex)
                     {
-                        if (DebugMode) Console.WriteLine($"[CoreSvc.GetText] Error processing child element ({child?.Current.Name ?? "N/A"}): {ex.Message}");
+                        debugLog?.Invoke($"[CoreSvc.GetText] Error processing child element: {ex.Message}");
                     }
                 }
             }
-            catch (Exception ex)
+            catch (OperationCanceledException)
             {
-                if (DebugMode) Console.WriteLine($"[CoreSvc.GetText] Error in GetTextFromElement for element {element?.Current.Name ?? "N/A"}: {ex.Message}");
-            }
-            if (DebugMode) Console.WriteLine($"[CoreSvc.GetText] Accumulated text before final trim for {element?.Current.Name ?? "N/A"}:\n{accumulatedText}");
-            return accumulatedText.Trim();
-        }
-
-        public async Task<(string? matchedText, string? error)> ExtractAndMatchAsync(string windowIdentifier, string regexPattern)
-        {
-            if (DebugMode) Console.WriteLine($"[CoreSvc] Attempting extraction: Window '{windowIdentifier}', Regex: '{regexPattern}'");
-            AutomationElement? targetWindow = await Task.Run(() => FindWindow(windowIdentifier));
-
-            if (targetWindow == null)
-            {
-                return (null, $"Window '{windowIdentifier}' not found.");
-            }
-            if (DebugMode) Console.WriteLine($"[CoreSvc] Found window: {targetWindow.Current.Name}");
-
-            string allText = await Task.Run(() => GetTextFromElement(targetWindow));
-            if (string.IsNullOrWhiteSpace(allText))
-            {
-                return (null, "No text extracted from the window.");
-            }
-
-            try
-            {
-                Match m = Regex.Match(allText, regexPattern, RegexOptions.Multiline | RegexOptions.IgnoreCase);
-                if (m.Success)
-                {
-                    string result = m.Groups.Count > 1 && !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value : m.Value;
-                    if (DebugMode) Console.WriteLine("[CoreSvc] Match found: " + result);
-                    return (result, null);
-                }
-
-                if (DebugMode) Console.WriteLine("[CoreSvc] No match found.");
-                return (null, "No match found.");
+                throw;
             }
             catch (Exception ex)
             {
-                if (DebugMode) Console.WriteLine($"[CoreSvc] Error during regex matching: {ex.Message}");
-                return (null, $"Error during regex matching: {ex.Message}");
+                debugLog?.Invoke($"[CoreSvc.GetText] Error reading window elements: {ex.Message}");
             }
+
+            debugLog?.Invoke($"[CoreSvc.GetText] Extracted {seen.Count} unique text segments ({accumulated.Length} chars).");
+            return accumulated.ToString();
         }
 
-        public void ListAvailableWindows()
+        public IReadOnlyList<WindowInfo> ListAvailableWindows(Action<string>? debugLog = null)
         {
-            if (DebugMode) Console.WriteLine("Available Windows (Title - Process Name - Process ID):");
+            Action<string>? logger = debugLog ?? (_debugMode ? (Action<string>)Console.WriteLine : null);
+            List<WindowInfo> result = new List<WindowInfo>();
+
             AutomationElementCollection windows = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
-
             foreach (AutomationElement window in windows)
             {
                 try
                 {
-                    if (string.IsNullOrEmpty(window.Current.Name) || window.Current.IsOffscreen) 
+                    string title = window.Current.Name;
+                    if (string.IsNullOrEmpty(title) || window.Current.IsOffscreen)
                         continue;
-                    
+
                     int processId = window.Current.ProcessId;
-                    string windowTitle = window.Current.Name;
                     string processName = "N/A";
                     try
                     {
-                        Process process = Process.GetProcessById(processId);
+                        using Process process = Process.GetProcessById(processId);
                         processName = process.ProcessName;
                     }
                     catch (ArgumentException)
                     {
                         processName = "Process Exited";
                     }
-                    if (DebugMode) Console.WriteLine($"Title: {windowTitle} - Process: {processName} (ID: {processId})");
+
+                    result.Add(new WindowInfo(title, processName, processId));
                 }
-                catch (ElementNotAvailableException) { continue; }
+                catch (ElementNotAvailableException)
+                {
+                    continue;
+                }
                 catch (Exception ex)
                 {
-                    if (DebugMode) Console.WriteLine($"[CoreSvc] Error listing window: {ex.Message}");
+                    logger?.Invoke($"[CoreSvc] Error listing window: {ex.Message}");
                 }
             }
+
+            return result;
         }
+#else
+        public IReadOnlyList<WindowInfo> ListAvailableWindows(Action<string>? debugLog = null)
+        {
+            throw new PlatformNotSupportedException("Window enumeration is only supported on Windows (.NET Framework 4.8).");
+        }
+#endif
     }
 }

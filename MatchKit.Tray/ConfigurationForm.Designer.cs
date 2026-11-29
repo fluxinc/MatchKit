@@ -1,3 +1,4 @@
+#nullable disable
 namespace MatchKit.Tray
 {
     partial class ConfigurationForm
