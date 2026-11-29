@@ -15,12 +15,12 @@ Windows automation tool to extract text from applications using UI Automation, p
 ## Features
 
 - **Text Extraction**: Uses UI Automation to extract text from Windows applications.
-- **Regex Matching**: Applies regular expressions to find patterns in extracted text.
-- **API Integration**: Calls REST APIs with extracted data; processes JSON responses.
-- **JSON Path Extraction**: Extracts specific values from JSON using dot notation.
-- **Hotkey Automation**: System tray app with configurable global hotkeys (`-k, --hotkey`).
-- **Clipboard Integration**: Pastes results at the cursor position.
-- **Debug Mode**: Provides detailed logging for troubleshooting.
+- **Regex Matching**: Applies regular expressions (with timeout protection) to find patterns in extracted text.
+- **API Integration**: Calls REST APIs with Windows Integrated Authentication (`UseDefaultCredentials`), configurable timeouts (`-t, --timeout`), and JSON parsing (root objects and arrays).
+- **JSON Path Extraction**: Extracts specific values from JSON using dot and array notation.
+- **Hotkey Automation**: System tray app with configurable global hotkeys (`-k, --hotkey`), including `Ctrl`, `Alt`, `Shift`, and `Win` modifiers, plus single-flight protection against accidental duplicate presses.
+- **Clipboard Integration**: Pastes results at the cursor position after hotkey modifiers release, with transient clipboard-lock retries.
+- **Sanitized Diagnostics**: Built-in **View Diagnostics / Last Error...** dialog in the tray app (no log files written to disk; excludes extracted window text, titles, substituted URL values, and response bodies) plus interactive `-d, --debug` console mode.
 - **Persistent Configuration**: Saves and loads automation settings via the registry.
 
 ## Core Workflow
@@ -28,10 +28,10 @@ Windows automation tool to extract text from applications using UI Automation, p
 MatchKit processes information as follows:
 
 ```mermaid
-graph TB
-    A["UI &quot;Invoice: INV123&quot;"] -- REGEX &quot;(INV\\d+)&quot; --> B("&quot;INV123&quot;");
-    B -- URL &quot;api.com/invoice/$1&quot; --> C["GET &quot;api.com/invoice/INV12345&quot;"];
-    C -- JSON-KEY &quot;invoice.total&quot; --> E("&quot;$1,235.00&quot;");
+flowchart TB
+    A["UI: Invoice: INV123"] -->|"REGEX: (INV\d+)"| B("INV123")
+    B -->|"URL: api.com/invoice/$1"| C["GET api.com/invoice/INV123"]
+    C -->|"JSON-KEY: invoice.total"| E("$1,235.00")
 ```
 
 ## Target Users
@@ -50,27 +50,29 @@ MatchKit helps users automate repetitive text-related tasks on Windows:
 
 Shared library with core functionality:
 
-- `TextAutomationService`: UI Automation for window finding and text extraction.
-- `HttpUtilityService`: HTTP client for API calls.
-- `AutomationOrchestrator`: Manages workflow for console and tray apps.
+- `TextAutomationService`: UI Automation for window finding and text extraction on an MTA worker thread.
+- `HttpUtilityService`: Shared HTTP client with Windows Integrated Authentication and per-request timeouts.
+- `AutomationOrchestrator`: Manages workflow, typed error codes, and sanitized diagnostics for console and tray apps.
+- `HotkeyParser` / `HotkeyBinding`: Parses and validates global hotkey combinations.
 - `ConfigurationService`: Handles saving and loading settings from the registry.
 
 ### MatchKit (Console Application)
 
 Command-line tool for direct automation:
 
-- Lists available windows.
+- Lists available windows (`--list-windows`).
 - Extracts text using regex.
-- Calls APIs and processes responses.
-- Ideal for testing configurations.
+- Calls APIs and processes JSON responses.
+- Ideal for testing and saving configurations.
 
 ### MatchKit.Tray (System Tray Application)
 
 System tray application for hotkey-triggered automation:
 
-- Global hotkey registration.
-- Pastes results via clipboard.
-- Provides user notifications.
+- Global hotkey registration (`MOD_NOREPEAT`, conflict reporting, modifier-release handling).
+- Single-flight execution guard to prevent overlapping runs.
+- Pastes results via clipboard with retry handling.
+- In-memory **View Diagnostics / Last Error...** dialog (also opened by clicking error notifications).
 - Uses persistent configuration.
 
 ## Installation
@@ -169,11 +171,12 @@ MatchKit uses command-line options. Settings can be saved to the registry for `M
 **Operational Options (`MatchKit.exe`, `MatchKit.Tray.exe`):**
 Define a single automation task or a hotkey's action.
 
-- `-w, --window`: Window identifier (process name, exact title, or regex title pattern). **[Required]**
-- `-r, --regex`: Regex pattern to find and extract text. Use `()` for capture groups. `$1` is used for API calls or output. **[Required]**
-- `-u, --url`: (Optional) URL template. Extracted text (usually `$1`) is inserted. Example: `http://api.example.com/items/$1`. An HTTP GET request is made.
-- `-j, --json-key`: (Optional) If `--url` is used and API returns JSON, specifies the dot notation path to the desired value. Example: `data.name`.
-- `-d, --debug`: (Optional) Enables debug logging (window text, full API response).
+- `-w, --window` (alias `--window-identifier` in `MatchKit.exe`): Window identifier (process name, exact title, or regex title pattern). **[Required]**
+- `-r, --regex` (alias `--regex-pattern` in `MatchKit.exe`): Regex pattern to find and extract text. Use `()` for capture groups. `$1` is used for API calls or output. **[Required]**
+- `-u, --url` (alias `--url-template` in `MatchKit.exe`): (Optional) URL template. Extracted text (`$1`) is URL-encoded and inserted. Example: `http://api.example.com/items/$1`. An HTTP GET request is made.
+- `-j, --json-key`: (Optional) If `--url` is used and API returns JSON, specifies the JSON path to the desired value (objects or root arrays). Example: `data.name` or `[0].name`.
+- `-t, --timeout`: (Optional) HTTP request timeout in seconds (default: `15`).
+- `-d, --debug`: (Optional) Enables interactive debug console logging (step trace, HTTP status, and response length).
 
 **Configuration Options (Persistent Settings):**
 Manage configurations in the Windows Registry. Requires admin privileges.
@@ -242,11 +245,11 @@ MatchKit.Tray.exe
 
 **Supported Hotkey Formats:**
 
-- Modifier + key: `Ctrl+R`, `Alt+F1`, `Shift+A`
-- Multiple modifiers: `Ctrl+Shift+R`, `Ctrl+Alt+D`
-- Function keys: `F1`-`F12`
-- Number keys: `0`-`9`
-- Letter keys: `A`-`Z`
+- Modifier + key: `Ctrl+R`, `Alt+F1`, `Shift+A`, `Win+D`
+- Multiple modifiers: `Ctrl+Shift+R`, `Ctrl+Alt+D`, `Win+Shift+F2`
+- Function keys: `F1`-`F24`
+- Number keys: `0`-`9` (or `NumPad0`-`NumPad9`)
+- Letter keys: `A`-`Z`, navigation keys (`Space`, `Tab`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`), and punctuation keys (`-`, `=`, `.`, `,`, `/`, etc.)
 
 ## Real-World Examples
 
@@ -317,38 +320,42 @@ MatchKit.Tray.exe -w "CRM" -r "CUST(\d+)" -u "https://api.crm.com/customers/$1" 
 
 ## JSON Path Syntax
 
-The `-j` parameter supports standard JSON path notation:
+The `-j` parameter supports standard JSON path notation on both JSON objects and root arrays:
 
 - Property: `name`
 - Nested: `data.customer.name`
 - Array index: `items[0]`
 - Array property: `items[0].name`
+- Root array property: `[0].name`
 
 ## Troubleshooting
 
+- **Tray Diagnostics**: Right-click the MatchKit tray icon and choose **View Diagnostics / Last Error...** (or click an error notification) to see which step failed, error code, HTTP status, and timing. Diagnostics stay in memory and omit window contents, titles, substituted URL values, and HTTP response bodies.
 - **Window Not Found**: Use `MatchKit.exe --list-windows`. Try exact process name (e.g., `notepad.exe`). Use regex for dynamic titles.
-- **Regex Not Matching**: Test on [regex101.com](https://regex101.com). Use `-d` to see extracted text. `()` creates capture groups; `$1` uses the first.
-- **API Issues**: Verify URL accessibility. Check authentication. Use `-d` for full response. Test API with tools like Postman.
-- **Hotkey Conflicts**: Choose a unique hotkey (`-k, --hotkey`). Try different combinations. Some apps may intercept hotkeys.
-- **Clipboard/Paste Issues**: Ensure target app has focus. Check for paste restrictions.
+- **Regex Not Matching**: Test on [regex101.com](https://regex101.com). Use `MatchKit.exe -d` to trace matching steps. `()` creates capture groups; `$1` uses the first.
+- **API Issues**: Verify URL accessibility, authentication, and timeout (`-t`). Check the HTTP status code in **View Diagnostics / Last Error...** or `MatchKit.exe -d`.
+- **Hotkey Conflicts**: MatchKit reports an error on startup if another application owns the hotkey. Run `MatchKit.Tray.exe --config` to choose a different combination.
+- **Clipboard/Paste Issues**: Ensure the target app has focus and check for paste restrictions. If another app briefly locks the clipboard, MatchKit retries automatically and reports a clipboard-busy error if it remains locked.
 
 ## Building from Source
 
 ```bash
 git clone https://github.com/fluxinc/MatchKit.git
 cd MatchKit
-msbuild MatchKit.sln /p:Configuration=Release
+dotnet build MatchKit.sln -c Release
+dotnet test MatchKit.Tests/MatchKit.Tests.csproj -c Release
 ```
 
-Or build individual projects (`MatchKit.Core.csproj`, `MatchKit.csproj`, `MatchKit.Tray.csproj`).
+You can also open `MatchKit.sln` in Visual Studio 2019+ or build with `msbuild MatchKit.sln /p:Configuration=Release`.
 
 ## Architecture
 
 ```
 MatchKit.sln
-├── MatchKit.Core/           # Shared library (automation logic)
+├── MatchKit.Core/           # Shared library (automation logic, diagnostics, hotkey parsing)
 ├── MatchKit/                # Console application
-└── MatchKit.Tray/           # System tray application
+├── MatchKit.Tray/           # System tray application
+└── MatchKit.Tests/          # Unit tests (xUnit)
 ```
 
 ## Contributing

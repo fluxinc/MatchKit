@@ -28,7 +28,8 @@ Create a simple automation: extract a number from Notepad.
    ```bash
    MatchKit.exe -w "notepad.exe" -r "Order ID: (\d+)" -u "http://api.example.com/orders/$1" -j "orderDetails.status"
    ```
-   Use `-d` (debug) to see the full API response for JSON path troubleshooting.
+   Use `-d` (debug) for step-by-step troubleshooting logs (HTTP status and response length), and `-t` (`--timeout`) to adjust the HTTP timeout in seconds (default 15).
+   In `MatchKit.Tray.exe`, right-click the tray icon and choose "View Diagnostics / Last Error..." (or click an error notification) to see which step failed.
 
 **5. (Optional) Save Configuration (`MatchKit.exe`):**
    Save settings for `MatchKit.Tray.exe` or `MatchKit.exe` defaults (requires admin):
@@ -63,8 +64,9 @@ Key options for `MatchKit.exe` and `MatchKit.Tray.exe`:
 - `-w, --window`: Window identifier (process name, title, or regex). **[Required]**
 - `-r, --regex`: Regex pattern for extraction. Use `()` for capture groups. **[Required]**
 - `-u, --url`: (Optional) URL template for API GET requests (e.g., `http://api.example.com/items/$1`).
-- `-j, --json-key`: (Optional) Dot notation path for JSON value (e.g., `data.name`).
-- `-d, --debug`: (Optional) Enable detailed debug logging.
+- `-j, --json-key`: (Optional) JSON path for value extraction (e.g., `data.name` or `[0].name`).
+- `-t, --timeout`: (Optional) HTTP request timeout in seconds (default: 15).
+- `-d, --debug`: (Optional) Enable interactive debug console logging.
 - `-k, --hotkey`: (Tray app) Global hotkey (e.g., "Ctrl+Shift+R"). Also used with `MatchKit.exe --save`.
 - `-c, --config`: Interactive configuration mode (admin rights needed to save).
 - `-s, --save`: (`MatchKit.exe` only) Saves command-line settings to registry (admin rights needed).
@@ -94,7 +96,7 @@ MatchKit.Tray.exe
 MatchKit.Tray.exe -w "notepad" -r "\d{4}" -k "Ctrl+R"
 ```
 
-Supported Hotkey Formats: `Ctrl+R`, `Alt+F1`, `Ctrl+Shift+R`, `F5`, `A`, etc.
+Supported Hotkey Formats: `Ctrl+R`, `Alt+F1`, `Ctrl+Shift+R`, `Win+D`, `F5`, etc.
 
 ## Testing Your Configuration
 
@@ -122,11 +124,12 @@ Supported Hotkey Formats: `Ctrl+R`, `Alt+F1`, `Ctrl+Shift+R`, `F5`, `A`, etc.
 
 ## Troubleshooting
 
+- **Tray Diagnostics**: Right-click the tray icon -> "View Diagnostics / Last Error..." (or click an error notification) to see the failed step, error code, and HTTP status.
 - **Window Not Found**: `MatchKit.exe --list-windows`. Try process name (`notepad.exe`). Use regex for dynamic titles.
 - **Regex Not Matching**: Test at regex101.com. Use `-d` (debug). `()` creates capture groups; `$1` is the first.
-- **API Issues**: Verify URL. Check auth. Use `-d` for full response. Test API with Postman.
-- **Hotkey Conflicts**: Choose a unique hotkey. Try different combinations.
-- **Clipboard/Paste**: Ensure target app has focus. Check for paste restrictions.
+- **API Issues**: Verify URL, authentication, and timeout (`-t`). Check the HTTP status code in Diagnostics or `MatchKit.exe -d`.
+- **Hotkey Conflicts**: MatchKit reports hotkey registration conflicts on startup. Run `MatchKit.Tray.exe --config` to choose a different hotkey.
+- **Clipboard/Paste**: Ensure target app has focus and check for paste restrictions.
 
 ## Support
 
