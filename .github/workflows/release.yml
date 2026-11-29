@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Restore dependencies
+        run: dotnet restore MatchKit.sln
+
+      - name: Build solution (Release)
+        run: dotnet build MatchKit.sln --configuration Release --no-restore
+
+      - name: Run unit tests (net48 and net10.0)
+        run: dotnet test MatchKit.Tests/MatchKit.Tests.csproj --configuration Release --no-build --verbosity normal
+
+      - name: Build Inno Setup installer and portable zip
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+
+          & $iscc "installer\MatchKitSetup.iss"
+
+          $verPrefix = $tag.TrimStart('v')
+          $installer = Get-ChildItem "installer\output\MatchKitSetup-$verPrefix*.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "Tag $tag does not match built installer in installer\output."
+          }
+
+          $stage = "release-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "MatchKit.Tray\bin\Release\net48\*.exe" $stage
+          Copy-Item "MatchKit.Tray\bin\Release\net48\*.dll" $stage
+          Copy-Item "MatchKit.Tray\bin\Release\net48\*.config" $stage
+          Copy-Item "MatchKit\bin\Release\net48\MatchKit.exe" $stage
+          Copy-Item "MatchKit\bin\Release\net48\MatchKit.exe.config" $stage
+          Copy-Item "installer\input\README.txt" $stage
+          Copy-Item "LICENSE" $stage
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "installer\output\MatchKit-$tag-win.zip" -Force
+          Get-ChildItem "installer\output"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $changelog = Get-Content -Raw "CHANGELOG.md"
+          $pattern = "(?ms)^## \[" + [regex]::Escape($tag) + "\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          $match = [regex]::Match($changelog, $pattern)
+
+          $assets = @(Get-ChildItem "installer\output\*.exe", "installer\output\*.zip" | ForEach-Object { $_.FullName })
+          if ($match.Success) {
+            $notes = $match.Groups[1].Value.Trim()
+            Set-Content -Path "release-notes.md" -Value $notes -Encoding utf8
+            gh release create "$tag" @assets --title "$tag" --notes-file "release-notes.md"
+          } else {
+            gh release create "$tag" @assets --title "$tag" --generate-notes
+          }
