@@ -1,6 +1,7 @@
 ; MatchKit Inno Setup Script
 
 #define MyAppConfiguration "Release"
+#define MyAppTargetFramework "net48"
 ; Assuming idp.iss is in a known location or Inno Setup's include paths.
 ; If not, you might need to provide a full path:
 ; #include <C:\Program Files (x86)\Inno Download Plugin\idp.iss>
@@ -8,9 +9,9 @@
 #include <idp.iss>
 
 #define MyAppName "MatchKit"
-#define MyAppVersion GetVersionNumbersString('..\MatchKit.Tray\bin\' + MyAppConfiguration + '\MatchKit.Tray.exe')
+#define MyAppVersion GetVersionNumbersString('..\MatchKit.Tray\bin\' + MyAppConfiguration + '\' + MyAppTargetFramework + '\MatchKit.Tray.exe')
 #if "" == MyAppVersion
-  #error 'Could not get binary version from ..\MatchKit.Tray\bin\' + MyAppConfiguration + '\MatchKit.Tray.exe'
+  #error 'Could not get binary version from ..\MatchKit.Tray\bin\' + MyAppConfiguration + '\' + MyAppTargetFramework + '\MatchKit.Tray.exe'
 #endif
 #define MyAppPublisher "Flux Inc"
 #define MyAppURL "https://fluxinc.co"
@@ -27,6 +28,7 @@ AppSupportURL={#MyAppURL}/support
 DefaultDirName={autopf}\{#MyAppPublisher}\{#MyAppName}
 OutputDir=output
 OutputBaseFilename=MatchKitSetup-{#MyAppVersion}
+SetupIconFile=..\assets\matchkit.ico
 Compression=lzma
 PrivilegesRequired=admin
 DisableProgramGroupPage=yes
@@ -36,12 +38,13 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "..\MatchKit\bin\{#MyAppConfiguration}\MatchKit.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\MatchKit.Tray.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\MatchKit.Core.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\*.config"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\*.pdb"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\MatchKit\bin\{#MyAppConfiguration}\{#MyAppTargetFramework}\MatchKit.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\MatchKit\bin\{#MyAppConfiguration}\{#MyAppTargetFramework}\MatchKit.exe.config"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\{#MyAppTargetFramework}\MatchKit.Tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\{#MyAppTargetFramework}\MatchKit.Core.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\{#MyAppTargetFramework}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\{#MyAppTargetFramework}\*.config"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\MatchKit.Tray\bin\{#MyAppConfiguration}\{#MyAppTargetFramework}\*.pdb"; DestDir: "{app}"; Flags: ignoreversion
 Source: "input\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme;
 
 
@@ -56,7 +59,7 @@ Name: "{commondesktop}\{#MyAppName} Tray"; Filename: "{app}\{#MyAppExeName}"; Ta
 Name: desktopicon; Description: "Create a desktop shortcut for all users"; GroupDescription: "Additional shortcuts:"
 
 [Registry]
-Root: HKCU; SubKey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}Tray"; ValueData: "\""{app}\{#MyAppExeName}\"""; Flags: uninsdeletevalue
+Root: HKCU; SubKey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}Tray"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--config"; Description: "Launch application configuration"; Flags: postinstall waituntilterminated skipifsilent

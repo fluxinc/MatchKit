@@ -77,9 +77,9 @@ System tray application for hotkey-triggered automation:
 
 ### Prerequisites
 
-- Windows 7 or later.
-- .NET Framework 4.8.1.
-- Visual Studio 2019 or later (to build from source).
+- Windows 7 SP1 or later.
+- .NET Framework 4.8.
+- .NET SDK (or Visual Studio 2019+) to build from source.
 
 ### Binary Installation
 
@@ -125,7 +125,7 @@ Automate extracting a number from Notepad:
    MatchKit.exe -w "notepad.exe" -r "Order ID: (\d+)" -u "http://api.example.com/orders/$1" -j "orderDetails.status"
    ```
 
-   Use `-d` (debug) to view the full API response for troubleshooting JSON path extraction.
+   Use `-d` (debug) to view detailed execution logs (HTTP status, response length, and step diagnostics), and `-t` (`--timeout`) to adjust the HTTP request timeout in seconds (default `15`). In `MatchKit.Tray`, right-click the tray icon and choose **View Diagnostics / Last Error...** (or click an error notification) to inspect sanitized diagnostics for recent runs.
 
 **5. (Optional) Save Configuration (`MatchKit.exe`):**
    Save settings for `MatchKit.Tray.exe` or as defaults for `MatchKit.exe` (requires admin privileges):
@@ -262,18 +262,18 @@ MatchKit.Tray.exe
 # MatchKit.Tray.exe -w "InvoiceApp" -r "INV-(\d{6})" -u "http://erp.company.com/api/invoices/$1" -j "invoice.total" -k "Ctrl+I"
 ```
 
-### Medical Report Integration (DXA/DEXA)
+### Report Lookup Integration
 
-Regex `(A\d{8,}[A-Z]{2})` for accession numbers (A, 8+ digits, 2 uppercase letters).
+Regex `(A\d{8,}[A-Z]{2})` for alphanumeric accession/order numbers (`A`, 8+ digits, 2 uppercase letters).
 
 ```bash
 # Config to save with MatchKit.exe --save -k "Ctrl+T":
-# -w "PowerScribe" -r "(A\d{8,}[A-Z]{2})" -u "http://10.200.63.74:3000/en/show/exam/$1/template/5/format/text.json" -j "body"
+# -w "ReportEditor" -r "(A\d{8,}[A-Z]{2})" -u "http://reports.example.local/api/records/$1.json" -j "body"
 
 # Then run Tray app:
 MatchKit.Tray.exe
 # Or, test/run directly:
-# MatchKit.Tray.exe -w "PowerScribe" -r "(A\d{8,}[A-Z]{2})" -u "http://10.200.63.74:3000/en/show/exam/$1/template/5/format/text.json" -j "body" -k "Ctrl+T"
+# MatchKit.Tray.exe -w "ReportEditor" -r "(A\d{8,}[A-Z]{2})" -u "http://reports.example.local/api/records/$1.json" -j "body" -k "Ctrl+T"
 ```
 
 ### Customer ID Lookup
@@ -370,7 +370,7 @@ MIT License - see [LICENSE](LICENSE) file.
 ## Acknowledgments
 
 - Windows UI Automation
-- .NET Framework 4.8.1
+- .NET Framework 4.8
 - System.CommandLine
 - Newtonsoft.Json
 
