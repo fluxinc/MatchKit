@@ -28,3 +28,16 @@ jobs:
 
       - name: Run unit tests (net48 and net10.0)
         run: dotnet test MatchKit.Tests/MatchKit.Tests.csproj --configuration Release --no-build --verbosity normal
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+          & $iscc "installer\MatchKitSetup.iss"
+          Get-ChildItem "installer\output"
